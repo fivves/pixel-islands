@@ -47,6 +47,11 @@ Item {
   property bool requestedTransparent: false
   property bool useTransparentForeground: false
   property bool transparent: false
+  // The islands always paint an opaque fill (islandOpacity), so a wallpaper-sampled
+  // foreground resolves to the island's own colour and the icons vanish (measured
+  // 1.07:1 against the island vs 6.51:1 for the theme text). Keep the theme's text
+  // colour. Flip this to true only if the islands are ever made genuinely transparent.
+  readonly property bool sampleWallpaperForText: false
   property bool centerSectionHovered: false
   // One bar surface exists per monitor and each reports into this count, so a
   // pointer crossing from one monitor's bar to another's stays counted however
@@ -900,6 +905,10 @@ Item {
   }
 
   function refreshTransparentForeground() {
+    if (!sampleWallpaperForText) {
+      transparentForeground = themeForeground
+      return
+    }
     if (!requestedTransparent || transparentForegroundProc.running) return
 
     transparentForegroundProc.command = [

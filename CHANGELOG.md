@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here.
 
+## [1.0.1] - 2026-10-05
+
+Fix: bar text and icons vanished on bright or warm wallpapers.
+
+- Stop taking the transparent-bar foreground from `omarchy-bar-text-color`. That script samples the wallpaper, but these islands paint an opaque fill, so on a bright wallpaper it returned the island's own background colour: text rendered at about 1.06:1 contrast and the pills looked empty.
+- Added a `sampleWallpaperForText` property, default `false`, which keeps the theme's `Color.bar.text` (about 5.7:1 against the island fill). Set it to `true` to restore wallpaper sampling if the islands are ever made genuinely transparent.
+
 ## [1.0.0] - 2026-09-04
 
 Initial release.
