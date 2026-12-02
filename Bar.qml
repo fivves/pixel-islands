@@ -47,11 +47,6 @@ Item {
   property bool requestedTransparent: false
   property bool useTransparentForeground: false
   property bool transparent: false
-  // The islands always paint an opaque fill (islandOpacity), so a wallpaper-sampled
-  // foreground resolves to the island's own colour and the icons vanish (measured
-  // 1.07:1 against the island vs 6.51:1 for the theme text). Keep the theme's text
-  // colour. Flip this to true only if the islands are ever made genuinely transparent.
-  readonly property bool sampleWallpaperForText: false
   property bool centerSectionHovered: false
   // One bar surface exists per monitor and each reports into this count, so a
   // pointer crossing from one monitor's bar to another's stays counted however
@@ -102,6 +97,25 @@ Item {
   property real barDragScreenY: 0
   property real barDragOffsetX: 0
   property real barDragOffsetY: 0
+
+  // ── drop zones ────────────────────────────────────────────────────────
+  // Every island registers itself here so a drag can land on it even when it
+  // is empty. Before this, moduleDropAtScene only weighed MOUNTED widgets, so
+  // an empty island (or a region whose only widget was hidden) had nothing to
+  // aim at: a widget could not be dragged back into an empty centre, and a
+  // drop near an island silently fell to whatever slot happened to be nearest.
+  property var barDropZones: []
+  // Region the pointer is over while dragging, in scene coordinates. Drives
+  // the island tint.
+  property string barDragHoverRegion: ""
+  // True while the pointer is over the own-island pill: dropping there pins the
+  // widget into that pill instead of appending it to a region.
+  property bool barDragOwnIsland: false
+  // An island with no content keeps a footprint instead of collapsing to zero,
+  // so it is always a visible, aimable drop target; a drag in flight grows it
+  // further so it is easy to hit.
+  readonly property int emptyIslandWidth: 64
+  readonly property int dragTargetMinWidth: 120
   property bool barMoveActive: false
   property string barMoveCandidate: ""
   property var barMoveWindow: null
@@ -198,6 +212,8 @@ Item {
     barDragImageUrl = ""
     barDragTarget = null
     barDragTargetGeometry = null
+    barDragHoverRegion = ""
+    barDragOwnIsland = false
     barDragAfter = false
     barDragSceneX = 0
     barDragSceneY = 0
@@ -222,6 +238,132 @@ Item {
 
   function barDragScreenPoint(scenePoint) {
     return windowScreenPoint(scenePoint, barDragWindow)
+  }
+
+  // ── drop zones ────────────────────────────────────────────────────────
+  function registerDropZone(region, item) {
+    if (!region || !item) return
+    var next = []
+    for (var i = 0; i < barDropZones.length; i++)
+      if (barDropZones[i] && barDropZones[i].item !== item) next.push(barDropZones[i])
+    next.push({ region: String(region), item: item })
+    barDropZones = next
+  }
+
+  function unregisterDropZone(item) {
+    var next = []
+    var changed = false
+    for (var i = 0; i < barDropZones.length; i++) {
+      if (barDropZones[i] && barDropZones[i].item === item) { changed = true; continue }
+      next.push(barDropZones[i])
+    }
+    if (changed) barDropZones = next
+  }
+
+  // Which registered island the pointer is over, in scene coordinates. The
+  // smallest hit wins, so a zone nested in a larger one stays reachable.
+  function dropZoneAtScene(scenePoint, sourceSlot) {
+    var sourceWindow = slotWindow(sourceSlot) || barDragWindow
+    var best = null
+    for (var i = 0; i < barDropZones.length; i++) {
+      var zone = barDropZones[i]
+      var item = zone ? zone.item : null
+      if (!item || !item.visible || item.width <= 0 || item.height <= 0) continue
+      var zoneWindow = targetWindow(item)
+      if (sourceWindow && zoneWindow && !sameWindow(zoneWindow, sourceWindow)) continue
+      var point = { x: 0, y: 0 }
+      try {
+        point = item.mapToItem(null, 0, 0)
+      } catch (e) {
+        continue
+      }
+      if (scenePoint.x < point.x || scenePoint.x > point.x + item.width) continue
+      if (scenePoint.y < point.y || scenePoint.y > point.y + item.height) continue
+      var area = item.width * item.height
+      if (!best || area < best.area) best = { region: zone.region, item: item, area: area }
+    }
+    return best
+  }
+
+  function regionHasVisibleSlot(region, sourceSlot) {
+    var entries = layoutEntries(region)
+    for (var i = 0; i < entries.length; i++)
+      if (visibleModuleSlot(region, entryId(entries[i]), sourceSlot)) return true
+    return false
+  }
+
+  // centerBegin / center / centerEnd all render inside the one centre pill, so
+  // a drop there has to pick a band. Exactly one populated band keeps the drop
+  // in that band (a widget dragged out of centerEnd goes back to centerEnd);
+  // otherwise it lands in the middle.
+  function centerDropRegion(sourceSlot) {
+    var occupied = []
+    var regions = ["centerBegin", "center", "centerEnd"]
+    for (var i = 0; i < regions.length; i++)
+      if (regionHasVisibleSlot(regions[i], sourceSlot)) occupied.push(regions[i])
+    return occupied.length === 1 ? occupied[0] : "center"
+  }
+
+  // Islands that host the same pill (the three centre bands) count as one for
+  // "am I hovering a widget in the island under the pointer".
+  function sameIslandRegion(left, right) {
+    function band(region) {
+      return region === "centerBegin" || region === "center" || region === "centerEnd"
+        ? "center" : region
+    }
+    return band(String(left || "")) === band(String(right || ""))
+  }
+
+  // Where the "append to this region" caret goes: after the region's last
+  // visible widget, or at the island's inner edge when the region is empty.
+  function zoneMarkerRect(region, sourceSlot) {
+    var entries = layoutEntries(region)
+    for (var i = entries.length - 1; i >= 0; i--) {
+      var last = visibleModuleSlot(region, entryId(entries[i]), sourceSlot)
+      if (last) return dropMarkerRect(last, region !== "right")
+    }
+    for (var j = 0; j < barDropZones.length; j++) {
+      var zone = barDropZones[j]
+      if (!zone || zone.region !== region || !zone.item || zone.item.width <= 0) continue
+      var point = { x: 0, y: 0 }
+      try {
+        point = barDragScreenPoint(zone.item.mapToItem(null, 0, 0))
+      } catch (e) {
+        continue
+      }
+      var thickness = Style.spacing.xs
+      if (vertical) {
+        return {
+          x: point.x,
+          y: point.y + zone.item.height / 2 - thickness / 2,
+          width: zone.item.width,
+          height: thickness
+        }
+      }
+      var inner = region === "right" ? point.x : point.x + zone.item.width
+      return {
+        x: inner - thickness / 2,
+        y: point.y,
+        width: thickness,
+        height: zone.item.height
+      }
+    }
+    return null
+  }
+
+  // Island width: content plus padding, widened to a usable target while a
+  // drag is in flight so an empty pill can still be dropped on.
+  function islandWidth(contentWidth) {
+    if (contentWidth > 0) return contentWidth + islandPadX * 2
+    return barDragSource !== null ? dragTargetMinWidth : emptyIslandWidth
+  }
+
+  function dropRegionHighlighted(region) {
+    if (barDragSource === null) return false
+    if (region === "center")
+      return barDragHoverRegion === "center" || barDragHoverRegion === "centerBegin"
+        || barDragHoverRegion === "centerEnd"
+    return barDragHoverRegion === region
   }
 
   function dropMarkerRect(slot, after) {
@@ -351,8 +493,65 @@ Item {
   readonly property int reservedTop: 6        // VISUAL gap above islands: island top sits this far below screen top
   readonly property int reservedBottom: 0     // extra panel space below islands (0 = panel ends at island bottom)
   readonly property int bottomOverlap: 4      // px of Hyprland's gaps_out (10) to reclaim so bottom visual gap = 10 - 4 = 6
-  // Which screens show the bar. Empty array = all screens. Example: ["DP-1"].
-  readonly property var barScreens: [] // all screens by default; e.g. ["DP-1"] for a single monitor
+  // ── own-island membership ────────────────────────────────────────────
+  // Widgets listed here render in the pill right of the left island instead of
+  // sharing it, matched by id. The entry STAYS in whatever shell.json section
+  // files it under (an invented region name is stripped by the stock
+  // normalizer, and PluginRegistry would not count the widget as "in the bar"),
+  // so the split happens at render time.
+  //
+  // Editable at runtime: drop a widget on the pill to pin it, drag it out to
+  // release it. Membership lives in the plugin's own state file because
+  // shell.json entries are rebuilt from {id} + settings on every widget
+  // settings push, which would drop an inline flag.
+  readonly property var defaultOwnIslandWidgetIds: ["omarchy.media"]
+  property var ownIslandWidgetIds: defaultOwnIslandWidgetIds
+  property string ownIslandStatePath: stateHome + "/pixel-islands/own-island.json"
+
+  function setOwnIslandIds(ids) {
+    ownIslandWidgetIds = Array.isArray(ids) ? ids.slice() : []
+    ownIslandStore.setText(JSON.stringify({ ids: ownIslandWidgetIds }, null, 2) + "\n")
+  }
+
+  function addOwnIslandWidget(id) {
+    var wanted = String(id || "")
+    if (!wanted || ownIslandWidgetIds.indexOf(wanted) >= 0) return false
+    var next = ownIslandWidgetIds.slice()
+    next.push(wanted)
+    setOwnIslandIds(next)
+    return true
+  }
+
+  function removeOwnIslandWidget(id) {
+    var wanted = String(id || "")
+    var index = ownIslandWidgetIds.indexOf(wanted)
+    if (index < 0) return false
+    var next = ownIslandWidgetIds.slice()
+    next.splice(index, 1)
+    setOwnIslandIds(next)
+    return true
+  }
+
+  function absorbOwnIslandState(raw) {
+    var body = String(raw || "")
+    if (!body) return
+    var parsed = null
+    try {
+      parsed = JSON.parse(body)
+    } catch (e) {
+      return
+    }
+    if (!parsed || !Array.isArray(parsed.ids)) return
+    var next = []
+    for (var i = 0; i < parsed.ids.length; i++) next.push(String(parsed.ids[i]))
+    ownIslandWidgetIds = next
+  }
+
+  // The far-right pill keeps ONLY these (battery, weather, clock). Every other
+  // entry filed under the `right` section renders in a second pill immediately
+  // to its left, so anything dropped into `right` later joins that icon pill
+  // instead of stretching the clock pill.
+  readonly property var rightPillWidgetIds: ["omarchy.power", "omarchy.weather", "omarchy.clock"]
 
   // Derived — do not edit directly. Panel reserves top gap + island (+ any
   // extra bottom). A negative bottom margin overlaps Hyprland's gaps_out so
@@ -366,8 +565,10 @@ Item {
   readonly property int centerModulesHeight: maxRegionContentHeight("center")
   readonly property int rightModulesHeight: maxRegionContentHeight("right")
 
-  // Sum of VISIBLE content widths in the right region, trimming the tray's
-  // reserved drawer extent while collapsed (no dead blank strip in the island).
+  // Sum of VISIBLE content widths in the right region of ONE bar surface. The
+  // right island no longer sizes itself from this (see rightIsland): it takes
+  // its width from its own Row, because moduleSlots holds a slot per bar
+  // surface and summing them counted every widget once per monitor.
   readonly property int rightVisibleContentWidth: rightRegionVisibleWidth()
 
   function regionSlots(region) {
@@ -394,14 +595,10 @@ Item {
     var total = 0
     for (var i = 0; i < slots.length; i++) {
       var s = slots[i]
-      if (s.moduleName === "omarchy.tray" && s.activeItem) {
-        var tray = s.activeItem
-        // Only count the visible pinned width when the drawer is collapsed.
-        var w = tray.expanded === true ? (s.width || tray.implicitWidth) : ((s.width || tray.implicitWidth) - (tray.drawerExtent || 0))
-        total += Math.max(0, w)
-      } else {
-        total += s.width || s.implicitWidth || 0
-      }
+      // Omarchy 4.5+ tray animates its own drawer: implicitWidth already
+      // includes revealExtent, so there is no statically reserved space to
+      // trim. Use the slot width as-is and let the tray drive the animation.
+      total += s.width || s.implicitWidth || 0
     }
     return Math.max(1, Math.ceil(total))
   }
@@ -415,9 +612,14 @@ Item {
   function normalizeLayout(layout) {
     var normalized = Util.normalizeLayout(Util.isPlainObject(layout) ? layout : fallbackBarConfig.layout)
     return {
-      left:   pinTrayToInner(normalized.left,   "left"),
-      center: pinTrayToInner(normalized.center, "center"),
-      right:  pinTrayToInner(normalized.right,  "right")
+      left:        pinTrayToInner(normalized.left, "left"),
+      centerBegin: normalized.centerBegin || [],
+      center:      pinTrayToInner(normalized.center, "center"),
+      centerEnd:   normalized.centerEnd || [],
+      right:       pinTrayToInner(normalized.right, "right"),
+      // Kept so a widget the settings UI files under Tray is not dropped; it
+      // renders at the end of the right section (see layoutEntries).
+      tray:        normalized.tray || []
     }
   }
 
@@ -469,7 +671,90 @@ Item {
   function layoutEntries(region) {
     var serial = barConfigSerial
     var entries = layoutConfig ? layoutConfig[region] : null
-    return Array.isArray(entries) ? entries : []
+    var list = Array.isArray(entries) ? entries : []
+    // `tray` is a real stock bar section. This bar has no tray pill, and
+    // dropping its entries silently made them invisible, so they render at the
+    // end of the right section instead. shell.json keeps them where they are.
+    if (region === "right" && layoutConfig && Array.isArray(layoutConfig.tray)
+        && layoutConfig.tray.length > 0)
+      return list.concat(layoutConfig.tray)
+    return list
+  }
+
+  // ── own-island helpers ────────────────────────────────────────────────
+  // Is this entry one of the widgets that gets a pill of its own?
+  function isOwnIslandWidget(entry) {
+    var id = entryId(entry)
+    for (var i = 0; i < ownIslandWidgetIds.length; i++)
+      if (ownIslandWidgetIds[i] === id) return true
+    return false
+  }
+
+  // A region's entries minus the ones carved out into their own island.
+  function layoutEntriesWithoutOwnIsland(region) {
+    var entries = layoutEntries(region)
+    var out = []
+    for (var i = 0; i < entries.length; i++)
+      if (!isOwnIslandWidget(entries[i])) out.push(entries[i])
+    return out
+  }
+
+  // The section the own-island pill belongs to, for the drag highlight.
+  function ownIslandDropRegion() {
+    var entries = ownIslandEntries()
+    return entries.length > 0 ? regionOfEntry(entries[0]) : "left"
+  }
+
+  // Own-island entries in bar order.
+  function ownIslandEntries() {
+    var sections = ["left", "centerBegin", "center", "centerEnd", "right"]
+    var out = []
+    for (var s = 0; s < sections.length; s++) {
+      var entries = layoutEntries(sections[s])
+      for (var i = 0; i < entries.length; i++)
+        if (isOwnIslandWidget(entries[i])) out.push(entries[i])
+    }
+    return out
+  }
+
+  // The section an own-island entry came from, so its slot keeps reporting the
+  // real region: inline settings deltas and the panel tab order both look
+  // slots up by region + module name.
+  function regionOfEntry(entry) {
+    var sections = ["left", "centerBegin", "center", "centerEnd", "right"]
+    var id = entryId(entry)
+    for (var s = 0; s < sections.length; s++) {
+      var entries = layoutEntries(sections[s])
+      for (var i = 0; i < entries.length; i++)
+        if (entryId(entries[i]) === id) return sections[s]
+    }
+    return "left"
+  }
+
+  // ── right-pill split helpers ──────────────────────────────────────────
+  function isRightPillWidget(entry) {
+    var id = entryId(entry)
+    for (var i = 0; i < rightPillWidgetIds.length; i++)
+      if (rightPillWidgetIds[i] === id) return true
+    return false
+  }
+
+  // Entries that stay on the far-right pill.
+  function rightPillEntries() {
+    var entries = layoutEntries("right")
+    var out = []
+    for (var i = 0; i < entries.length; i++)
+      if (isRightPillWidget(entries[i])) out.push(entries[i])
+    return out
+  }
+
+  // Everything else in `right`: the status icons plus the tray.
+  function rightInnerEntries() {
+    var entries = layoutEntries("right")
+    var out = []
+    for (var i = 0; i < entries.length; i++)
+      if (!isRightPillWidget(entries[i])) out.push(entries[i])
+    return out
   }
 
   // Tab order for the panels in one bar region. Scoped to a single bar surface
@@ -639,6 +924,24 @@ Item {
     return Util.canonicalWidgetId(name)
   }
 
+  // Registry metadata for a bar widget ({ displayName, sourceDir, firstParty,
+  // schema, ... }). Null for qml/command modules and unknown ids.
+  function widgetMetadata(name) {
+    var widgets = barWidgetRegistry ? barWidgetRegistry.widgets : null
+    if (!widgets) return null
+    var entry = widgets[canonicalWidgetId(name)]
+    return entry && entry.metadata ? entry.metadata : null
+  }
+
+  // First-party widgets get this bar itself as `bar` (they read barForeground,
+  // fontFamily, barSize, ...). Third-party ones get the stock PluginBarApi.
+  function isFirstPartyWidget(name) {
+    var id = String(name || "")
+    var meta = widgetMetadata(id)
+    if (meta && meta.firstParty !== undefined) return meta.firstParty === true
+    return id.indexOf("omarchy.") === 0
+  }
+
   function expandPath(path) {
     return BarModel.expandPath(path, home)
   }
@@ -656,7 +959,26 @@ Item {
     return source ? Util.fileUrl(source) : ""
   }
 
-  Component.onCompleted: applyBarConfig()
+  // Own-island state: created on first run, read once, written on every change.
+  Process {
+    id: ownIslandMkdir
+    command: ["mkdir", "-p", root.stateHome + "/pixel-islands"]
+    onExited: ownIslandStore.reload()
+  }
+
+  FileView {
+    id: ownIslandStore
+    path: root.ownIslandStatePath
+    watchChanges: false
+    printErrors: false
+    onLoaded: root.absorbOwnIslandState(text())
+    onLoadFailed: function(error) { if (!ownIslandMkdir.running) ownIslandMkdir.running = true }
+  }
+
+  Component.onCompleted: {
+    applyBarConfig()
+    ownIslandMkdir.running = true
+  }
 
   // Revealing the indicators widens their section, which can slide a neighbour
   // under a stationary pointer. Collapsing on that un-hover would move it back
@@ -723,6 +1045,15 @@ Item {
     var fromEntries = rawLayoutSection(config, fromRegion)
     var toEntries = rawLayoutSection(config, toRegion)
     var fromIndex = rawEntryIndex(fromEntries, fromName)
+    if (fromIndex < 0 && fromRegion === "right" && toRegion !== "tray") {
+      // A `tray` entry renders inside the right section (layoutEntries folds it
+      // in), so a drag out of one arrives labelled "right". Find it in tray
+      // instead, or the move silently reports no change and the widget is
+      // stuck in a section it cannot leave.
+      fromEntries = rawLayoutSection(config, "tray")
+      fromIndex = rawEntryIndex(fromEntries, fromName)
+      if (fromIndex >= 0) fromRegion = "tray"
+    }
     if (fromIndex < 0) return false
 
     var toIndex = beforeName ? rawEntryIndex(toEntries, beforeName) : toEntries.length
@@ -745,7 +1076,7 @@ Item {
     return true
   }
 
-  function dropBarModule(source, toRegion, beforeName) {
+  function dropBarModule(source, toRegion, beforeName, ownIsland) {
     if (!source || !source.region || !source.moduleName || !toRegion) return false
     if (source.region === toRegion && source.moduleName === beforeName) return false
     if (!root.shell || typeof root.shell.mutateShellConfig !== "function") return false
@@ -754,7 +1085,14 @@ Item {
     root.shell.mutateShellConfig(function(config) {
       changed = moveModuleInConfig(config, source.region, source.moduleName, toRegion, beforeName)
     })
-    return changed
+
+    // A drop ON the pill pins the widget there even when the entry does not have
+    // to move (it may already be last in its section); a drop anywhere else
+    // releases it, so the pill never traps a widget.
+    var membership = ownIsland === true
+      ? addOwnIslandWidget(source.moduleName)
+      : removeOwnIslandWidget(source.moduleName)
+    return changed || membership
   }
 
   function moduleDropAtScene(scenePoint, sourceSlot) {
@@ -787,7 +1125,24 @@ Item {
       })
     }
 
-    return BarModel.nearestDropTarget(candidates, scenePoint, root.vertical)
+    var nearest = BarModel.nearestDropTarget(candidates, scenePoint, root.vertical)
+    var zone = dropZoneAtScene(scenePoint, sourceSlot)
+
+    // Over the own-island pill: pin it there, whatever widget sits nearest.
+    if (zone && zone.region === "own")
+      return { slot: null, after: true, region: ownIslandDropRegion(), own: true }
+
+    var zoneRegion = zone ? (zone.region === "center" ? centerDropRegion(sourceSlot) : zone.region) : ""
+
+    // Hovering a widget inside the island under the pointer: insert right next
+    // to it, exactly as before.
+    if (nearest && nearest.slot && (!zoneRegion || sameIslandRegion(nearest.slot.region, zoneRegion)))
+      return { slot: nearest.slot, after: nearest.after, region: nearest.slot.region }
+
+    // Hovering bare island space (or an empty island): append to that region.
+    if (zoneRegion) return { slot: null, after: true, region: zoneRegion }
+
+    return nearest ? { slot: nearest.slot, after: nearest.after, region: nearest.slot.region } : null
   }
 
   function visibleModuleSlot(region, name, sourceSlot) {
@@ -905,10 +1260,6 @@ Item {
   }
 
   function refreshTransparentForeground() {
-    if (!sampleWallpaperForText) {
-      transparentForeground = themeForeground
-      return
-    }
     if (!requestedTransparent || transparentForegroundProc.running) return
 
     transparentForegroundProc.command = [
@@ -1045,7 +1396,7 @@ Item {
   }
 
   Variants {
-    model: root.barScreens.length > 0 ? Quickshell.screens.filter(function(s) { return root.barScreens.indexOf(s.name) !== -1 }) : Quickshell.screens
+    model: Quickshell.screens
 
     delegate: Component {
       BarPanel {
@@ -1057,7 +1408,7 @@ Item {
   }
 
   Variants {
-    model: root.barScreens.length > 0 ? Quickshell.screens.filter(function(s) { return root.barScreens.indexOf(s.name) !== -1 }) : Quickshell.screens
+    model: Quickshell.screens
 
     delegate: Component {
       DragGhostPanel {
@@ -1070,7 +1421,7 @@ Item {
   }
 
   Variants {
-    model: root.barScreens.length > 0 ? Quickshell.screens.filter(function(s) { return root.barScreens.indexOf(s.name) !== -1 }) : Quickshell.screens
+    model: Quickshell.screens
 
     delegate: Component {
       BarMoveGhostPanel {
@@ -1085,18 +1436,16 @@ Item {
   component BarPanel: PanelWindow {
     id: barWindow
 
+    // Omarchy 4.6 removed qs.Ui's ScreenMoveRemap (the park-on-hide guard), so hiding
+    // is a margin change with the surface kept mapped, and nothing remaps it now.
     // Hiding parks the bar just past its screen edge instead of unmapping it.
     // Unmapping frees the layer surface and the whole scene graph, so every
     // reveal has to rebuild them — new surface, re-shaped glyphs, re-uploaded
     // textures — which measures ~150ms against ~20ms to tear down. Parking
     // keeps the surface alive, so showing is only a margin change.
-    visible: !remapGuard.remapping
+    visible: true
     exclusionMode: root.barHidden ? ExclusionMode.Ignore : ExclusionMode.Auto
 
-    ScreenMoveRemap {
-      id: remapGuard
-      window: barWindow
-    }
 
     margins {
       top: root.barHidden && root.position === "top" ? -root.panelHeight : 0
@@ -1230,8 +1579,13 @@ Item {
           anchors.top: parent.top
           anchors.topMargin: root.reservedTop
           height: root.islandHeight
-          width: leftModulesRow.implicitWidth + root.islandPadX * 2
-          color: root.background
+          width: root.islandWidth(leftModulesRow.implicitWidth)
+          color: root.dropRegionHighlighted("left")
+            ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.24)
+            : root.background
+
+          Component.onCompleted: root.registerDropZone("left", leftIsland)
+          Component.onDestruction: root.unregisterDropZone(leftIsland)
           radius: Math.min(root.cornerRadius, height / 2)
           opacity: root.islandOpacity
           clip: false
@@ -1244,7 +1598,7 @@ Item {
             spacing: 0
 
             Repeater {
-              model: root.layoutEntries("left")
+              model: root.layoutEntriesWithoutOwnIsland("left")
 
               ModuleSlot {
                 required property var modelData
@@ -1255,13 +1609,67 @@ Item {
           }
         }
 
-        // ── CENTER ISLAND (content-sized, centered in the free space) ──
-        Item {
-          id: centerWrapper
+        // ── OWN-ISLAND PILL (now playing / media) ────────────────────
+        // Renders the widgets listed in ownIslandWidgetIds in their own pill
+        // right after the left island, so now playing stops riding at the end
+        // of the workspace pill. Sits islandSpacing from the left island; the
+        // centre island is screen-centred, so nothing downstream shifts.
+        //
+        // The island is NEVER hidden via `visible`: hiding a bar surface's
+        // parent flips the child widget's own visible to false and it paints
+        // nothing even after the parent comes back. Width collapses to 0
+        // instead, which shows nothing and keeps the widget alive.
+        Rectangle {
+          id: ownIsland
           anchors.left: leftIsland.right
           anchors.leftMargin: root.islandSpacing
-          anchors.right: rightIsland.left
-          anchors.rightMargin: root.islandSpacing
+          anchors.top: parent.top
+          anchors.topMargin: root.reservedTop
+          height: root.islandHeight
+          width: root.islandWidth(ownModulesRow.implicitWidth)
+          color: root.barDragHoverRegion === "own" || root.dropRegionHighlighted(root.ownIslandDropRegion())
+            ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.24)
+            : root.background
+          radius: Math.min(root.cornerRadius, height / 2)
+          opacity: root.islandOpacity
+          clip: true
+
+          // A new track changes the label width: animate the pill instead of
+          // snapping it, and let the reveal clip while it grows.
+          Behavior on width {
+            NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
+          }
+
+          Component.onCompleted: root.registerDropZone("own", ownIsland)
+          Component.onDestruction: root.unregisterDropZone(ownIsland)
+
+          Row {
+            id: ownModulesRow
+            anchors.left: parent.left
+            anchors.leftMargin: root.islandPadX
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 0
+
+            Repeater {
+              model: root.ownIslandEntries()
+
+              ModuleSlot {
+                required property var modelData
+                entry: modelData
+                region: root.regionOfEntry(modelData)
+              }
+            }
+          }
+        }
+
+        // ── CENTER ISLAND (content-sized, pinned to the ABSOLUTE screen centre) ──
+        Item {
+          id: centerWrapper
+          // Full-bar wrapper (NOT the gap between the islands):
+          // centerIsland's anchors.centerIn then resolves to the screen
+          // midpoint, so the widget never drifts with island widths.
+          anchors.left: parent.left
+          anchors.right: parent.right
           anchors.top: parent.top
           anchors.topMargin: root.reservedTop
           height: root.islandHeight
@@ -1270,8 +1678,13 @@ Item {
             id: centerIsland
             anchors.centerIn: parent
             height: root.islandHeight
-            width: centerModulesRow.implicitWidth + root.islandPadX * 2
-            color: root.background
+            width: root.islandWidth(centerModulesRow.implicitWidth)
+            color: root.dropRegionHighlighted("center")
+              ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.24)
+              : root.background
+
+            Component.onCompleted: root.registerDropZone("center", centerIsland)
+            Component.onDestruction: root.unregisterDropZone(centerIsland)
             radius: Math.min(root.cornerRadius, height / 2)
             opacity: root.islandOpacity
             clip: false
@@ -1281,6 +1694,19 @@ Item {
               anchors.centerIn: parent
               spacing: 0
 
+              // Stock omarchy hangs centerBegin and centerEnd off the two edges
+              // of the center box, and the settings UI files the clock under
+              // centerEnd. Render all three here so those entries exist at all.
+              Repeater {
+                model: root.layoutEntries("centerBegin")
+
+                ModuleSlot {
+                  required property var modelData
+                  entry: modelData
+                  region: "centerBegin"
+                }
+              }
+
               Repeater {
                 model: root.layoutEntries("center")
 
@@ -1289,6 +1715,65 @@ Item {
                   entry: modelData
                   region: "center"
                 }
+              }
+
+              Repeater {
+                model: root.layoutEntries("centerEnd")
+
+                ModuleSlot {
+                  required property var modelData
+                  entry: modelData
+                  region: "centerEnd"
+                }
+              }
+            }
+          }
+        }
+
+        // ── RIGHT-INNER PILL (tray + status icons) ───────────────────
+        // Everything in the `right` section that is not in rightPillWidgetIds,
+        // in the same order shell.json lists it. Anchored to the right pill's
+        // left edge so the two read as a pair, islandSpacing apart.
+        //
+        // Never hide an island with `visible`: hiding a bar surface's parent
+        // flips the child widget's own visible to false and it paints nothing.
+        // A zero width shows nothing and keeps the widgets alive.
+        //
+        // The tray keeps its place at the START of this row, exactly as it sits
+        // at the start of the right section today, so its drawer still reveals
+        // inward and this pill's width still tracks the reveal frame for frame.
+        Rectangle {
+          id: rightInnerIsland
+          anchors.right: rightIsland.left
+          anchors.rightMargin: root.islandSpacing
+          anchors.top: parent.top
+          anchors.topMargin: root.reservedTop
+          height: root.islandHeight
+          width: root.islandWidth(rightInnerModulesRow.implicitWidth)
+          color: root.dropRegionHighlighted("right")
+            ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.24)
+            : root.background
+
+          Component.onCompleted: root.registerDropZone("right", rightInnerIsland)
+          Component.onDestruction: root.unregisterDropZone(rightInnerIsland)
+          radius: Math.min(root.cornerRadius, height / 2)
+          opacity: root.islandOpacity
+          clip: false
+
+          Row {
+            id: rightInnerModulesRow
+            anchors.right: parent.right
+            anchors.rightMargin: root.islandPadX
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 0
+
+            Repeater {
+              model: root.rightInnerEntries()
+
+              ModuleSlot {
+                required property var modelData
+                entry: modelData
+                region: root.regionOfEntry(modelData)
               }
             }
           }
@@ -1302,17 +1787,23 @@ Item {
           anchors.top: parent.top
           anchors.topMargin: root.reservedTop
           height: root.islandHeight
-          // Width trims the tray's collapsed drawer extent so no dead blank
-          // strip sits inside the island next to the tray arrow.
-          width: root.rightVisibleContentWidth + root.islandPadX * 2
-          color: root.background
+          // Width follows the tray's own animated reveal; a second animation
+          // here would make the background lag the icons.
+          // Per-surface row width (same pattern as the left/centre islands).
+          // root.moduleSlots holds every bar surface's slots, so summing them
+          // counted each widget once per monitor and left a dead blank strip
+          // on multi-display setups. A Row's implicitWidth is local to this
+          // surface and still tracks the tray's animated reveal per frame.
+          width: rightModulesRow.implicitWidth + root.islandPadX * 2
+          color: root.dropRegionHighlighted("right")
+            ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.24)
+            : root.background
+
+          Component.onCompleted: root.registerDropZone("right", rightIsland)
+          Component.onDestruction: root.unregisterDropZone(rightIsland)
           radius: Math.min(root.cornerRadius, height / 2)
           opacity: root.islandOpacity
           clip: false
-
-          Behavior on width {
-            NumberAnimation { duration: 600; easing.type: Easing.OutCubic }
-          }
 
           Row {
             id: rightModulesRow
@@ -1322,7 +1813,7 @@ Item {
             spacing: 0
 
             Repeater {
-              model: root.layoutEntries("right")
+              model: root.rightPillEntries()
 
               ModuleSlot {
                 required property var modelData
@@ -1756,6 +2247,12 @@ Item {
     readonly property bool qmlCustom: customType === "qml"
     readonly property bool commandCustom: customType === "command"
     readonly property bool registered: registryComponent !== null
+    readonly property var widgetMeta: root.widgetMetadata(moduleName)
+    readonly property string pluginSourceDir: widgetMeta && widgetMeta.sourceDir
+      ? String(widgetMeta.sourceDir).replace(/\/+$/, "") : ""
+    // A plugin widget (not a qml/command module, not first-party) is served by
+    // this bar instead of omarchy.bar, so it gets a per-widget api below.
+    readonly property bool hostedPlugin: registered && !root.isFirstPartyWidget(moduleName)
     readonly property var activeItem: {
       if (registered) return registryLoader.item
       if (qmlCustom) return qmlLoader.item
@@ -1917,13 +2414,23 @@ Item {
           var drop = root.moduleDropAtScene(scenePoint, slot)
           root.barDragTarget = drop ? drop.slot : null
           root.barDragAfter = drop ? drop.after : false
-          root.barDragTargetGeometry = drop ? root.dropMarkerRect(drop.slot, drop.after) : null
+          root.barDragOwnIsland = drop ? drop.own === true : false
+          root.barDragHoverRegion = drop && drop.own === true
+            ? "own"
+            : (drop && drop.region ? drop.region : "")
+          root.barDragTargetGeometry = drop
+            ? (drop.slot
+              ? root.dropMarkerRect(drop.slot, drop.after)
+              : root.zoneMarkerRect(drop.own === true ? "own" : drop.region, slot))
+            : null
         }
       }
 
       onReleased: function(mouse) {
         var wasDragging = dragging
         var targetSlot = root.barDragTarget
+        var targetRegion = root.barDragHoverRegion
+        var targetOwn = root.barDragOwnIsland
         var afterTarget = root.barDragAfter
 
         if (wasDragging) suppressClick = true
@@ -1933,6 +2440,12 @@ Item {
 
         if (wasDragging && targetSlot) {
           root.dropBarModuleAtTarget(slot, targetSlot, afterTarget)
+          mouse.accepted = true
+        } else if (wasDragging && targetRegion) {
+          // Dropped on bare island space, or on the own-island pill, which
+          // pins the widget instead of just appending it.
+          root.dropBarModule(slot, targetRegion === "own" ? root.ownIslandDropRegion() : targetRegion,
+            "", targetOwn)
           mouse.accepted = true
         } else if (!wasDragging) {
           mouse.accepted = false
@@ -1956,13 +2469,70 @@ Item {
       }
     }
 
+    // ── plugin hosting ────────────────────────────────────────────────
+    // A replacement bar only receives a scoped shell for ITSELF, so
+    // `bar.shell.serviceFor(<widget id>)` answered null for every third-party
+    // widget: service-backed widgets (media visualizers and friends) read
+    // "nothing playing" forever and then hid themselves by their own rules.
+    // Host the plugin's own service here and hand the widget a facade that can
+    // resolve it, which is what the stock bar's PluginBarApi does.
+    // QML ids are document-scoped and are NOT readable as `slot.someId` from
+    // the bar, so each slot exposes what it hosts as real properties.
+    readonly property var entryShellApi: entryShellFacade
+    readonly property var widgetBarApi: barApi
+    readonly property var serviceHostLoader: widgetServiceHostLoader
+
+    EntryShellFacade {
+      id: entryShellFacade
+      pluginId: slot.moduleName
+      hostShell: root.shell
+      serviceHost: widgetServiceHostLoader.item
+    }
+
+    // Only instantiated for a third-party widget whose plugin lives on disk,
+    // so first-party slots carry no extra file watchers.
+    Loader {
+      id: widgetServiceHostLoader
+      active: slot.hostedPlugin && slot.pluginSourceDir !== ""
+      sourceComponent: pluginServiceHostComponent
+      onLoaded: {
+        item.pluginId = slot.moduleName
+        item.sourceDir = slot.pluginSourceDir
+        item.shellFacade = entryShellFacade
+      }
+    }
+    // Same surface the built-in bar hands a third-party widget, so a plugin
+    // cannot tell which bar is rendering it.
+    PluginBarApi {
+      id: barApi
+      pluginId: slot.moduleName
+      moduleName: slot.moduleName
+      shell: entryShellFacade
+      foreground: root.foreground
+      barForeground: root.barForeground
+      background: root.background
+      fontFamily: root.fontFamily
+      position: root.position
+      vertical: root.vertical
+      barHidden: root.barHidden
+      barSize: root.barSize
+      transparent: root.transparent
+      foregroundAnimationEnabled: root.foregroundAnimationEnabled
+      layoutConfig: root.layoutConfig
+      activePopout: root.activePopout
+      sessionLocked: root.shell ? root.shell.sessionLocked === true : false
+      _showTooltip: function(target, text) { root.showTooltip(target, text) }
+      _hideTooltip: function(target) { root.hideTooltip(target) }
+      _run: function(command) { root.run(command) }
+    }
+
     onActiveItemChanged: Qt.callLater(injectProps)
     onModuleSettingsChanged: injectProps()
 
     function injectProps() {
       var target = activeItem
       if (!target) return
-      if ("bar" in target) target.bar = root
+      if ("bar" in target) target.bar = slot.hostedPlugin ? barApi : root
       if ("moduleName" in target) target.moduleName = moduleName
       if ("settings" in target) target.settings = moduleSettings
     }
@@ -1970,6 +2540,294 @@ Item {
     Component {
       id: customCommandModuleComponent
       CustomCommandModule { entry: slot.entry }
+    }
+  }
+
+  // ── IPC: status / doctor ─────────────────────────────────────────────
+  // `qs -p /usr/share/omarchy/shell ipc call pixel-islands status`
+  // Answers: which regions rendered, each entry's mounted width/visibility,
+  // registered drop zones, and the live drag state. This is how a widget that
+  // "doesn't show up" gets explained without guessing.
+  IpcHandler {
+    target: "pixel-islands"
+
+    function status(): string {
+      var regions = ["left", "centerBegin", "center", "centerEnd", "right", "tray"]
+      var layout = {}
+      var mounted = []
+      for (var r = 0; r < regions.length; r++) {
+        // Raw shell.json arrays: layoutEntries() folds `tray` into `right` for
+        // rendering, and this report must show every entry exactly once.
+        var entries = root.layoutConfig && Array.isArray(root.layoutConfig[regions[r]])
+          ? root.layoutConfig[regions[r]] : []
+        layout[regions[r]] = []
+        for (var i = 0; i < entries.length; i++) {
+          var id = root.entryId(entries[i])
+          layout[regions[r]].push(id)
+          var slot = null
+          for (var m = 0; m < root.moduleSlots.length; m++) {
+            var candidate = root.moduleSlots[m]
+            if (candidate && candidate.moduleName === id && candidate.visible
+                && candidate.width > 0) { slot = candidate; break }
+          }
+          mounted.push({
+            id: id,
+            region: regions[r],
+            mounted: slot !== null,
+            width: slot ? Math.round(slot.width) : 0
+          })
+        }
+      }
+      var zones = []
+      for (var z = 0; z < root.barDropZones.length; z++)
+        if (root.barDropZones[z]) zones.push(root.barDropZones[z].region)
+      return JSON.stringify({
+        barId: root.manifest && root.manifest.id ? String(root.manifest.id) : "",
+        position: root.position,
+        layout: layout,
+        slots: mounted,
+        dropZones: zones,
+        ownIsland: root.ownIslandWidgetIds,
+        // A locked session parks every bar surface, so slots read 0/visible
+        // false even though the widgets are healthy. Say so instead of letting
+        // the reader blame the bar.
+        locked: root.shell ? root.shell.sessionLocked === true : false,
+        dragging: root.barDragSource !== null,
+        hoverRegion: root.barDragHoverRegion
+      })
+    }
+
+    // Deep probe for one widget id: what the widget actually received, and
+    // whether the service host loaded its service. Answers "installed but
+    // invisible" without guessing.
+    function probe(id: string): string {
+      var wanted = String(id || "")
+      for (var i = 0; i < root.moduleSlots.length; i++) {
+        var slot = root.moduleSlots[i]
+        if (!slot || slot.moduleName !== wanted) continue
+        var item = slot.activeItem
+        var api = item && "bar" in item ? item.bar : null
+        return JSON.stringify({
+          id: wanted,
+          region: slot.region,
+          registered: slot.registered,
+          hostedPlugin: slot.hostedPlugin,
+          firstParty: root.isFirstPartyWidget(wanted),
+          sourceDir: slot.pluginSourceDir,
+          metaFirstParty: slot.widgetMeta ? slot.widgetMeta.firstParty : null,
+          metaSourceDir: slot.widgetMeta ? slot.widgetMeta.sourceDir : null,
+          barIsApi: api !== null && api !== root,
+          shellPresent: api ? (api.shell !== null && api.shell !== undefined) : null,
+          serviceHostLoaded: slot.serviceHostLoader ? slot.serviceHostLoader.item !== null : null,
+          serviceEntry: slot.serviceHostLoader && slot.serviceHostLoader.item
+            ? slot.serviceHostLoader.item.serviceEntry : "",
+          hasServiceProp: item ? ("service" in item) : false,
+          serviceNull: item && "service" in item ? item.service === null : null,
+          itemVisible: item ? item.visible : null,
+          implicitWidth: item ? Math.round(item.implicitWidth) : null
+        })
+      }
+      return JSON.stringify({ error: "no mounted slot", id: wanted })
+    }
+
+    // Pin a widget into its own pill, or release it back into its section.
+    // Same drop path as the pointer; used by the placer script and for testing.
+    function pin(id: string): string {
+      for (var i = 0; i < root.moduleSlots.length; i++) {
+        var slot = root.moduleSlots[i]
+        if (!slot || slot.moduleName !== String(id)) continue
+        return root.dropBarModule(slot, root.ownIslandDropRegion(), "", true)
+          ? "ok" : "no change"
+      }
+      return "not mounted"
+    }
+
+    function unpin(id: string): string {
+      return root.removeOwnIslandWidget(String(id)) ? "ok" : "not pinned"
+    }
+
+    // Scriptable placement: move a widget into a region exactly the way a
+    // drag-drop does (append when `before` is empty). Same mutate path as the
+    // pointer, so scripting it exercises the real code.
+    function move(id: string, region: string, before: string): string {
+      for (var i = 0; i < root.moduleSlots.length; i++) {
+        var slot = root.moduleSlots[i]
+        if (!slot || slot.moduleName !== String(id)) continue
+        return root.dropBarModule(slot, String(region), String(before || ""))
+          ? "ok" : "no change"
+      }
+      return "not mounted"
+    }
+
+    function zones(): string {
+      var out = []
+      for (var z = 0; z < root.barDropZones.length; z++) {
+        var zone = root.barDropZones[z]
+        if (!zone || !zone.item) continue
+        out.push({
+          region: zone.region,
+          width: Math.round(zone.item.width),
+          visible: zone.item.visible
+        })
+      }
+      return JSON.stringify(out)
+    }
+  }
+
+  // ── third-party widget hosting ──────────────────────────────────────
+  //
+  // The stock bar hands every third-party bar widget a PluginBarApi whose
+  // `shell` is a facade for THAT plugin, which is how a widget resolves its
+  // own service (`bar.shell.serviceFor(moduleName)`). A replacement bar only
+  // gets a scoped shell for itself, and that one refuses every other id, so
+  // service-backed widgets always read null. These two components rebuild the
+  // missing half: a facade whose serviceFor answers from a service instance
+  // this bar hosts, loaded from the plugin's own manifest.
+  // Factory for the per-widget service host (a Loader instantiates it only
+  // where a plugin widget is actually mounted).
+  Component {
+    id: pluginServiceHostComponent
+
+    PluginServiceHost { }
+  }
+
+  component EntryShellFacade: QtObject {
+    id: facade
+
+    property string pluginId: ""
+    property var hostShell: null
+    property var serviceHost: null
+
+    property var appLibrary: null
+    property var bar: null
+    property var barConfig: hostShell ? hostShell.barConfig : ({})
+    property var idleConfig: ({})
+    property bool sessionLocked: hostShell ? hostShell.sessionLocked === true : false
+
+    function serviceFor(id) {
+      var wanted = String(id || "")
+      var hosted = serviceHost ? serviceHost.serviceFor(wanted) : null
+      if (hosted) return hosted
+      return hostShell && typeof hostShell.serviceFor === "function" ? hostShell.serviceFor(wanted) : null
+    }
+
+    function firstPartyServiceFor(id) {
+      return hostShell && typeof hostShell.firstPartyServiceFor === "function"
+        ? hostShell.firstPartyServiceFor(String(id || "")) : null
+    }
+
+    function pluginShellForBarEntry(ownerId, moduleName) {
+      return hostShell && typeof hostShell.pluginShellForBarEntry === "function"
+        ? hostShell.pluginShellForBarEntry(String(ownerId || ""), String(moduleName || "")) : null
+    }
+
+    function summon(id, payloadJson) {
+      return hostShell && typeof hostShell.summon === "function"
+        ? hostShell.summon(String(id || ""), String(payloadJson || "")) : false
+    }
+
+    function hide(id) {
+      return hostShell && typeof hostShell.hide === "function" ? hostShell.hide(String(id || "")) : false
+    }
+
+    function toggle(id, payloadJson) {
+      return hostShell && typeof hostShell.toggle === "function"
+        ? hostShell.toggle(String(id || ""), String(payloadJson || "")) : false
+    }
+
+    function isPluginOpen(id) {
+      return hostShell && typeof hostShell.isPluginOpen === "function"
+        ? hostShell.isPluginOpen(String(id || "")) : false
+    }
+
+    function updateEntryInline(id, settings) {
+      return hostShell && typeof hostShell.updateEntryInline === "function"
+        ? hostShell.updateEntryInline(String(id || ""), settings) : false
+    }
+
+    function mutateShellConfig(mutator) {
+      return hostShell && typeof hostShell.mutateShellConfig === "function"
+        ? hostShell.mutateShellConfig(mutator) : false
+    }
+  }
+
+  // Loads the `service` entry point a hosted widget's plugin declares. The
+  // shell keeps its own instance for the plugin, but a replacement bar cannot
+  // reach it through the scoped api, so this is the copy the widget talks to.
+  // Only plugins with a non-empty sourceDir that declare a service are loaded.
+  component PluginServiceHost: Item {
+    id: serviceHostRoot
+
+    property string pluginId: ""
+    property string sourceDir: ""
+    property var shellFacade: null
+
+    property var manifestData: ({})
+    property string serviceEntry: ""
+    readonly property var serviceItem: serviceLoader.item
+
+    visible: false
+    enabled: false
+    width: 0
+    height: 0
+
+    function serviceFor(id) {
+      var wanted = String(id || "")
+      if (!wanted || !serviceItem) return null
+      if (wanted === pluginId) return serviceItem
+      if (manifestData && String(manifestData.id || "") === wanted) return serviceItem
+      return null
+    }
+
+    function publicManifest() {
+      var base = manifestData || {}
+      return {
+        id: String(base.id || pluginId),
+        name: String(base.name || pluginId),
+        version: String(base.version || ""),
+        kinds: base.kinds || [],
+        entryPoints: base.entryPoints || {},
+        __sourceDir: sourceDir
+      }
+    }
+
+    function applyManifest(raw) {
+      var body = String(raw || "")
+      if (!body) return
+      var parsed = null
+      try {
+        parsed = JSON.parse(body)
+      } catch (e) {
+        return
+      }
+      if (!parsed || String(parsed.id || "") !== pluginId) return
+      var entry = parsed.entryPoints && parsed.entryPoints.service
+        ? String(parsed.entryPoints.service) : ""
+      if (!entry) return
+      manifestData = parsed
+      serviceEntry = "file://" + sourceDir + "/" + entry
+    }
+
+    FileView {
+      id: manifestView
+      path: serviceHostRoot.sourceDir ? serviceHostRoot.sourceDir + "/manifest.json" : ""
+      watchChanges: true
+      printErrors: false
+      onLoaded: serviceHostRoot.applyManifest(text())
+      onTextChanged: serviceHostRoot.applyManifest(text())
+    }
+
+    Loader {
+      id: serviceLoader
+      active: serviceHostRoot.serviceEntry !== ""
+      source: serviceHostRoot.serviceEntry
+      asynchronous: false
+      onLoaded: {
+        if (!item) return
+        if ("omarchyPath" in item) item.omarchyPath = root.omarchyPath
+        if ("shell" in item) item.shell = serviceHostRoot.shellFacade
+        if ("manifest" in item) item.manifest = serviceHostRoot.publicManifest()
+      }
     }
   }
 

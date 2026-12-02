@@ -2,6 +2,80 @@
 
 All notable changes to this project are documented here.
 
+## [1.1.0] - 2026-12-02
+
+Everything below the 1.0.1 line, in one release: the bar is now section-complete,
+drag-and-drop actually lands where you aim, and third-party plugin widgets work
+exactly as they do on the stock bar.
+
+### Third-party widgets
+
+- Bar widgets now receive the same `PluginBarApi` surface the built-in bar hands
+  them (colours, font, bar size, position, tooltip/popout helpers), so a plugin
+  cannot tell which bar is rendering it.
+- The bar hosts a widget plugin's declared `service` entry point and answers
+  `bar.shell.serviceFor(moduleId)` from it. A replacement bar only receives a
+  scoped shell for itself, which refuses every other plugin id, so service-backed
+  widgets (media visualizers and the like) previously read "nothing playing"
+  forever and hid themselves by their own rules. Symptom was a slot with
+  `width: 0, itemVisible: false` and a clean log.
+
+### Drag and drop
+
+- Every island is a drop target, detected by scene coordinates, not just by
+  mounted widgets. Dropping on bare island space appends to that island;
+  dropping on a widget inserts beside it; the island under the pointer tints.
+- Empty islands keep a `64px` footprint instead of collapsing to zero, and grow
+  to `120px` while a drag is in flight, so an empty pill stays aimable.
+- The centre pill resolves drops to `centerBegin` / `center` / `centerEnd`.
+- The standalone pill is pinnable: drop any widget on it to pin, drag it out to
+  release. Membership lives in `~/.local/state/pixel-islands/own-island.json`
+  because shell.json entries are rebuilt from `{ id } + settings` on every
+  settings push, which would drop an inline flag.
+
+### Sections
+
+- `tray` is a real stock section and was being dropped silently. Those widgets
+  now render at the end of the right pill, and they can be dragged back out
+  again (their slots report `right`, so the move previously reported no change).
+- `centerBegin` and `centerEnd` are rendered inside the centre pill, before and
+  after `center`, which is where the stock settings UI files the clock by
+  default.
+- The live-settings delta covers all six regions, so an edit that touches only
+  `tray` (or `centerBegin`/`centerEnd`) rebuilds the bar instead of being
+  swallowed.
+
+### Removed
+
+- `sampleWallpaperForText` (the 1.0.1 contrast switch) is gone. Sampling the
+  wallpaper was the wrong fix for opaque islands: the sampler returns the
+  island's own fill on bright wallpapers, and the actual defect is the native
+  double-click transparency toggle not suiting opaque pills. The bar always uses
+  the theme's bar text colour now. If you relied on the switch, pin
+  `transparentForeground = themeForeground` yourself.
+- `barScreens` (the per-screen filter). The bar follows `Quickshell.screens`
+  again; the right-island width bug it worked around is fixed at the source.
+
+### Fixes
+
+- Omarchy 4.6 compatibility: `qs.Ui`'s removed `ScreenMoveRemap` no longer kills
+  the bar; hiding parks the surface instead of unmapping it.
+- Centre island is anchored through a full-bar wrapper, so `centerIn` resolves
+  to the true screen midpoint rather than the midpoint of the free gap between
+  islands.
+- Right island takes its width from its own `Row` (single bar surface), so a
+  multi-monitor layout no longer double-counts slots into a blank strip.
+- Right island tracks the tray's animated drawer frame-for-frame (no second
+  width animation lagging the icons).
+- `barId` in the IPC status payload is read from the installed manifest, so the
+  same file works under `local.*` and `io.github.*` ids.
+
+### IPC
+
+- `qs -p /usr/share/omarchy/shell ipc call pixel-islands status | probe <id> |
+  zones | move <id> <region> <before> | pin <id> | unpin <id>` for diagnostics
+  and scripted placement.
+
 ## [1.0.1] - 2026-10-05
 
 Fix: bar text and icons vanished on bright or warm wallpapers.
