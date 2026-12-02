@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.fivves.pixel-islands",
   "name": "Pixel Islands",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "author": "Eddie Lucitt",
   "license": "MIT",
   "description": "Omarchy bar replacement with rounded floating islands, plain pixel-number spacing, drop-anywhere drag and drop, a pinnable standalone pill, and full support for third-party bar widgets.",

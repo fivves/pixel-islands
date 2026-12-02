@@ -110,7 +110,8 @@ Item {
   property string barDragHoverRegion: ""
   // True while the pointer is over the own-island pill: dropping there pins the
   // widget into that pill instead of appending it to a region.
-  property bool barDragOwnIsland: false
+  // Which pinned pill the pointer is over while dragging: "" | "own" | "rightPill".
+  property string barDragPinTo: ""
   // An island with no content keeps a footprint instead of collapsing to zero,
   // so it is always a visible, aimable drop target; a drag in flight grows it
   // further so it is easy to hit.
@@ -213,7 +214,7 @@ Item {
     barDragTarget = null
     barDragTargetGeometry = null
     barDragHoverRegion = ""
-    barDragOwnIsland = false
+    barDragPinTo = ""
     barDragAfter = false
     barDragSceneX = 0
     barDragSceneY = 0
@@ -551,7 +552,51 @@ Item {
   // entry filed under the `right` section renders in a second pill immediately
   // to its left, so anything dropped into `right` later joins that icon pill
   // instead of stretching the clock pill.
-  readonly property var rightPillWidgetIds: ["omarchy.power", "omarchy.weather", "omarchy.clock"]
+  // Far-right pill membership. Same idea as the own-island pill: drop a widget
+  // on the far-right pill to pin it, drop it anywhere else to release it, so the
+  // split is expressible with the pointer instead of a hardcoded id list.
+  readonly property var defaultRightPillWidgetIds: ["omarchy.power", "omarchy.weather", "omarchy.clock"]
+  property var rightPillWidgetIds: defaultRightPillWidgetIds
+  property string rightPillStatePath: stateHome + "/pixel-islands/right-pill.json"
+
+  function setRightPillIds(ids) {
+    rightPillWidgetIds = Array.isArray(ids) ? ids.slice() : []
+    rightPillStore.setText(JSON.stringify({ ids: rightPillWidgetIds }, null, 2) + "\n")
+  }
+
+  function addRightPillWidget(id) {
+    var wanted = String(id || "")
+    if (!wanted || rightPillWidgetIds.indexOf(wanted) >= 0) return false
+    var next = rightPillWidgetIds.slice()
+    next.push(wanted)
+    setRightPillIds(next)
+    return true
+  }
+
+  function removeRightPillWidget(id) {
+    var wanted = String(id || "")
+    var index = rightPillWidgetIds.indexOf(wanted)
+    if (index < 0) return false
+    var next = rightPillWidgetIds.slice()
+    next.splice(index, 1)
+    setRightPillIds(next)
+    return true
+  }
+
+  function absorbRightPillState(raw) {
+    var body = String(raw || "")
+    if (!body) return
+    var parsed = null
+    try {
+      parsed = JSON.parse(body)
+    } catch (e) {
+      return
+    }
+    if (!parsed || !Array.isArray(parsed.ids)) return
+    var next = []
+    for (var i = 0; i < parsed.ids.length; i++) next.push(String(parsed.ids[i]))
+    rightPillWidgetIds = next
+  }
 
   // Derived — do not edit directly. Panel reserves top gap + island (+ any
   // extra bottom). A negative bottom margin overlaps Hyprland's gaps_out so
@@ -739,12 +784,21 @@ Item {
     return false
   }
 
+  // Which pinned pill an entry belongs to ("" = an ordinary section).
+  function pillOf(id) {
+    var key = String(id || "")
+    if (!key) return ""
+    if (isOwnIslandWidget({ id: key })) return "own"
+    if (isRightPillWidget({ id: key })) return "rightPill"
+    return ""
+  }
+
   // Entries that stay on the far-right pill.
   function rightPillEntries() {
     var entries = layoutEntries("right")
     var out = []
     for (var i = 0; i < entries.length; i++)
-      if (isRightPillWidget(entries[i])) out.push(entries[i])
+      if (isRightPillWidget(entries[i]) && !isOwnIslandWidget(entries[i])) out.push(entries[i])
     return out
   }
 
@@ -753,7 +807,17 @@ Item {
     var entries = layoutEntries("right")
     var out = []
     for (var i = 0; i < entries.length; i++)
-      if (!isRightPillWidget(entries[i])) out.push(entries[i])
+      if (!isRightPillWidget(entries[i]) && !isOwnIslandWidget(entries[i])) out.push(entries[i])
+    return out
+  }
+
+  // A region's entries minus the ones a pill has claimed. Use this instead of
+  // layoutEntries() anywhere that renders, or a pinned widget paints twice.
+  function sectionEntries(region) {
+    var entries = layoutEntries(region)
+    var out = []
+    for (var i = 0; i < entries.length; i++)
+      if (!isOwnIslandWidget(entries[i])) out.push(entries[i])
     return out
   }
 
@@ -963,7 +1027,10 @@ Item {
   Process {
     id: ownIslandMkdir
     command: ["mkdir", "-p", root.stateHome + "/pixel-islands"]
-    onExited: ownIslandStore.reload()
+    onExited: {
+      ownIslandStore.reload()
+      rightPillStore.reload()
+    }
   }
 
   FileView {
@@ -972,6 +1039,15 @@ Item {
     watchChanges: false
     printErrors: false
     onLoaded: root.absorbOwnIslandState(text())
+    onLoadFailed: function(error) { if (!ownIslandMkdir.running) ownIslandMkdir.running = true }
+  }
+
+  FileView {
+    id: rightPillStore
+    path: root.rightPillStatePath
+    watchChanges: false
+    printErrors: false
+    onLoaded: root.absorbRightPillState(text())
     onLoadFailed: function(error) { if (!ownIslandMkdir.running) ownIslandMkdir.running = true }
   }
 
@@ -1076,7 +1152,7 @@ Item {
     return true
   }
 
-  function dropBarModule(source, toRegion, beforeName, ownIsland) {
+  function dropBarModule(source, toRegion, beforeName, pinTo) {
     if (!source || !source.region || !source.moduleName || !toRegion) return false
     if (source.region === toRegion && source.moduleName === beforeName) return false
     if (!root.shell || typeof root.shell.mutateShellConfig !== "function") return false
@@ -1086,12 +1162,21 @@ Item {
       changed = moveModuleInConfig(config, source.region, source.moduleName, toRegion, beforeName)
     })
 
-    // A drop ON the pill pins the widget there even when the entry does not have
-    // to move (it may already be last in its section); a drop anywhere else
-    // releases it, so the pill never traps a widget.
-    var membership = ownIsland === true
-      ? addOwnIslandWidget(source.moduleName)
-      : removeOwnIslandWidget(source.moduleName)
+    // A drop ON a pinned pill claims the widget for it even when the entry does
+    // not have to move (it may already sit in that section); a drop anywhere
+    // else releases it from both pills, so a pill never traps a widget.
+    var pin = String(pinTo || "")
+    var membership = false
+    if (pin === "own") {
+      membership = addOwnIslandWidget(source.moduleName)
+      membership = removeRightPillWidget(source.moduleName) || membership
+    } else if (pin === "rightPill") {
+      membership = addRightPillWidget(source.moduleName)
+      membership = removeOwnIslandWidget(source.moduleName) || membership
+    } else {
+      membership = removeOwnIslandWidget(source.moduleName)
+      membership = removeRightPillWidget(source.moduleName) || membership
+    }
     return changed || membership
   }
 
@@ -1128,16 +1213,34 @@ Item {
     var nearest = BarModel.nearestDropTarget(candidates, scenePoint, root.vertical)
     var zone = dropZoneAtScene(scenePoint, sourceSlot)
 
-    // Over the own-island pill: pin it there, whatever widget sits nearest.
-    if (zone && zone.region === "own")
-      return { slot: null, after: true, region: ownIslandDropRegion(), own: true }
+    // Over a pinned pill: claim the widget for it, whatever sits nearest, UNLESS
+    // the nearest widget already lives in that pill (then it is a reorder inside
+    // the pill and the normal insert path below handles it).
+    if (zone && (zone.region === "own" || zone.region === "rightPill")) {
+      var pill = zone.region
+      var hovered = nearest && nearest.slot ? { id: nearest.slot.moduleName } : null
+      var insidePill = hovered && (pill === "own" ? isOwnIslandWidget(hovered) : isRightPillWidget(hovered))
+      if (insidePill && nearest && nearest.slot)
+        return { slot: nearest.slot, after: nearest.after, region: nearest.slot.region, pin: pill }
+      return {
+        slot: null,
+        after: true,
+        region: pill === "own" ? ownIslandDropRegion() : "right",
+        pin: pill
+      }
+    }
 
     var zoneRegion = zone ? (zone.region === "center" ? centerDropRegion(sourceSlot) : zone.region) : ""
 
     // Hovering a widget inside the island under the pointer: insert right next
     // to it, exactly as before.
     if (nearest && nearest.slot && (!zoneRegion || sameIslandRegion(nearest.slot.region, zoneRegion)))
-      return { slot: nearest.slot, after: nearest.after, region: nearest.slot.region }
+      return {
+        slot: nearest.slot,
+        after: nearest.after,
+        region: nearest.slot.region,
+        pin: pillOf(nearest.slot.moduleName)
+      }
 
     // Hovering bare island space (or an empty island): append to that region.
     if (zoneRegion) return { slot: null, after: true, region: zoneRegion }
@@ -1174,11 +1277,11 @@ Item {
     return ""
   }
 
-  function dropBarModuleAtTarget(sourceSlot, targetSlot, afterTarget) {
+  function dropBarModuleAtTarget(sourceSlot, targetSlot, afterTarget, pinTo) {
     if (!sourceSlot || !targetSlot) return false
 
     var beforeName = afterTarget ? nextVisibleModuleName(targetSlot.region, targetSlot.moduleName, sourceSlot) : targetSlot.moduleName
-    return dropBarModule(sourceSlot, targetSlot.region, beforeName)
+    return dropBarModule(sourceSlot, targetSlot.region, beforeName, pinTo)
   }
 
   function moduleTargetClickable(target) {
@@ -1698,7 +1801,7 @@ Item {
               // of the center box, and the settings UI files the clock under
               // centerEnd. Render all three here so those entries exist at all.
               Repeater {
-                model: root.layoutEntries("centerBegin")
+                model: root.sectionEntries("centerBegin")
 
                 ModuleSlot {
                   required property var modelData
@@ -1708,7 +1811,7 @@ Item {
               }
 
               Repeater {
-                model: root.layoutEntries("center")
+                model: root.sectionEntries("center")
 
                 ModuleSlot {
                   required property var modelData
@@ -1718,7 +1821,7 @@ Item {
               }
 
               Repeater {
-                model: root.layoutEntries("centerEnd")
+                model: root.sectionEntries("centerEnd")
 
                 ModuleSlot {
                   required property var modelData
@@ -1795,11 +1898,11 @@ Item {
           // on multi-display setups. A Row's implicitWidth is local to this
           // surface and still tracks the tray's animated reveal per frame.
           width: rightModulesRow.implicitWidth + root.islandPadX * 2
-          color: root.dropRegionHighlighted("right")
+          color: root.barDragHoverRegion === "rightPill"
             ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.24)
             : root.background
 
-          Component.onCompleted: root.registerDropZone("right", rightIsland)
+          Component.onCompleted: root.registerDropZone("rightPill", rightIsland)
           Component.onDestruction: root.unregisterDropZone(rightIsland)
           radius: Math.min(root.cornerRadius, height / 2)
           opacity: root.islandOpacity
@@ -2414,14 +2517,14 @@ Item {
           var drop = root.moduleDropAtScene(scenePoint, slot)
           root.barDragTarget = drop ? drop.slot : null
           root.barDragAfter = drop ? drop.after : false
-          root.barDragOwnIsland = drop ? drop.own === true : false
-          root.barDragHoverRegion = drop && drop.own === true
-            ? "own"
+          root.barDragPinTo = drop && drop.pin ? String(drop.pin) : ""
+          root.barDragHoverRegion = root.barDragPinTo !== ""
+            ? root.barDragPinTo
             : (drop && drop.region ? drop.region : "")
           root.barDragTargetGeometry = drop
             ? (drop.slot
               ? root.dropMarkerRect(drop.slot, drop.after)
-              : root.zoneMarkerRect(drop.own === true ? "own" : drop.region, slot))
+              : root.zoneMarkerRect(root.barDragPinTo !== "" ? root.barDragPinTo : drop.region, slot))
             : null
         }
       }
@@ -2430,7 +2533,7 @@ Item {
         var wasDragging = dragging
         var targetSlot = root.barDragTarget
         var targetRegion = root.barDragHoverRegion
-        var targetOwn = root.barDragOwnIsland
+        var targetPin = root.barDragPinTo
         var afterTarget = root.barDragAfter
 
         if (wasDragging) suppressClick = true
@@ -2439,13 +2542,15 @@ Item {
         root.clearBarDrag()
 
         if (wasDragging && targetSlot) {
-          root.dropBarModuleAtTarget(slot, targetSlot, afterTarget)
+          root.dropBarModuleAtTarget(slot, targetSlot, afterTarget, targetPin)
           mouse.accepted = true
         } else if (wasDragging && targetRegion) {
-          // Dropped on bare island space, or on the own-island pill, which
-          // pins the widget instead of just appending it.
-          root.dropBarModule(slot, targetRegion === "own" ? root.ownIslandDropRegion() : targetRegion,
-            "", targetOwn)
+          // Dropped on bare island space, or on a pinned pill, which claims the
+          // widget instead of just appending it.
+          var dropRegion = targetRegion === "own"
+            ? root.ownIslandDropRegion()
+            : (targetRegion === "rightPill" ? "right" : targetRegion)
+          root.dropBarModule(slot, dropRegion, "", targetPin)
           mouse.accepted = true
         } else if (!wasDragging) {
           mouse.accepted = false
@@ -2588,6 +2693,7 @@ Item {
         slots: mounted,
         dropZones: zones,
         ownIsland: root.ownIslandWidgetIds,
+        rightPill: root.rightPillWidgetIds,
         // A locked session parks every bar surface, so slots read 0/visible
         // false even though the widgets are healthy. Say so instead of letting
         // the reader blame the bar.
@@ -2632,18 +2738,21 @@ Item {
 
     // Pin a widget into its own pill, or release it back into its section.
     // Same drop path as the pointer; used by the placer script and for testing.
-    function pin(id: string): string {
+    function pin(id: string, pill: string): string {
+      var target = String(pill || "") === "rightPill" ? "rightPill" : "own"
       for (var i = 0; i < root.moduleSlots.length; i++) {
         var slot = root.moduleSlots[i]
         if (!slot || slot.moduleName !== String(id)) continue
-        return root.dropBarModule(slot, root.ownIslandDropRegion(), "", true)
-          ? "ok" : "no change"
+        var region = target === "own" ? root.ownIslandDropRegion() : "right"
+        return root.dropBarModule(slot, region, "", target) ? "ok" : "no change"
       }
       return "not mounted"
     }
 
     function unpin(id: string): string {
-      return root.removeOwnIslandWidget(String(id)) ? "ok" : "not pinned"
+      var releasedOwn = root.removeOwnIslandWidget(String(id))
+      var releasedRight = root.removeRightPillWidget(String(id))
+      return releasedOwn || releasedRight ? "ok" : "not pinned"
     }
 
     // Scriptable placement: move a widget into a region exactly the way a
@@ -2657,6 +2766,25 @@ Item {
           ? "ok" : "no change"
       }
       return "not mounted"
+    }
+
+    // Run the real drop resolution at a scene point, as if `source` were
+    // being dragged there. Lets a script verify hit-testing with no pointer.
+    function resolve(x: string, y: string, source: string): string {
+      var src = null
+      for (var i = 0; i < root.moduleSlots.length; i++) {
+        var slot = root.moduleSlots[i]
+        if (slot && slot.moduleName === String(source)) { src = slot; break }
+      }
+      if (!src) return JSON.stringify({ error: "no mounted slot for " + String(source) })
+      var drop = root.moduleDropAtScene({ x: Number(x), y: Number(y) }, src)
+      if (!drop) return JSON.stringify({ drop: null })
+      return JSON.stringify({
+        slot: drop.slot ? drop.slot.moduleName : null,
+        after: drop.after === true,
+        region: drop.region || "",
+        pin: drop.pin || ""
+      })
     }
 
     function zones(): string {

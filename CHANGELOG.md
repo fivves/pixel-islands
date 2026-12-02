@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented here.
 
+## [1.1.1] - 2026-12-02
+
+Fix: the battery widget could not be moved off the far-right pill.
+
+- `rightPillWidgetIds` was a hardcoded `["omarchy.power", "omarchy.weather",
+  "omarchy.clock"]`, and BOTH right-section pills registered their drop zone as
+  the same region. Moving one of those widgets only reordered `right`, pill
+  membership never changed, and it snapped back to the far-right pill.
+- Far-right membership now lives in
+  `~/.local/state/pixel-islands/right-pill.json`, the same pattern as the
+  own-island pill. The far-right pill is its own drop zone (`rightPill`):
+  dropping a widget on it claims it, dropping it anywhere else releases it.
+- Dropping beside a widget keeps that widget's pill instead of ejecting the
+  dragged one, so reordering inside a pill still works.
+- A pinned widget is claimed exclusively: the centre bands and the
+  right-inner/right pills filter claimed ids so nothing renders twice.
+- IPC: `pin <id> <pill>` now takes `own` or `rightPill`, `unpin` releases both,
+  `status` reports both lists, and `resolve <x> <y> <id>` returns the drop
+  target at a scene point so hit-testing can be checked without a pointer.
+
 ## [1.1.0] - 2026-12-02
 
 Everything below the 1.0.1 line, in one release: the bar is now section-complete,
